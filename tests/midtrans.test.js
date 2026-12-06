@@ -144,10 +144,13 @@ test("handler webhook: 403 untuk signature palsu, 200 untuk signature sah", asyn
 
 test("ongkir & voucher dihitung server; item_details memuat ongkir dan voucher negatif", () => {
   const { hitungBiaya } = require("../src/utils/pembayaran");
-  assert.deepEqual(hitungBiaya("kurir-desa", null), { biayaKirim: 5000, diskon: 0 });
-  assert.deepEqual(hitungBiaya("kurir-desa", "panenraya"), { biayaKirim: 5000, diskon: 5000 });
-  assert.deepEqual(hitungBiaya("ambil-mandiri", "PANENRAYA"), { biayaKirim: 0, diskon: 0 }); // voucher hanya untuk kurir
-  assert.deepEqual(hitungBiaya("kurir-desa", "KODE-NGASAL"), { biayaKirim: 5000, diskon: 0 });
+  // Argumen ke-2 = potongan ongkir (Rp) dari voucher yang sudah divalidasi (tabel `vouchers`).
+  assert.deepEqual(hitungBiaya("kurir-desa", 0), { biayaKirim: 5000, diskon: 0 });
+  assert.deepEqual(hitungBiaya("kurir-desa"), { biayaKirim: 5000, diskon: 0 });
+  assert.deepEqual(hitungBiaya("kurir-desa", 5000), { biayaKirim: 5000, diskon: 5000 });
+  assert.deepEqual(hitungBiaya("kurir-desa", 2000), { biayaKirim: 5000, diskon: 2000 }); // potongan parsial
+  assert.deepEqual(hitungBiaya("kurir-desa", 9000), { biayaKirim: 5000, diskon: 5000 }); // tidak melebihi ongkir
+  assert.deepEqual(hitungBiaya("ambil-mandiri", 5000), { biayaKirim: 0, diskon: 0 }); // voucher hanya untuk kurir
 
   const items = [{ product_id: 1, product_name: "Beras", quantity: "2", unit: "kg", subtotal: "30000.00" }];
   const a = svc.buatItemDetails(items, 35000, { biayaKirim: 5000, diskon: 0 });

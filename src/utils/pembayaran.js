@@ -15,15 +15,46 @@ function jenisMetode(teks) {
   return "cod";
 }
 
-// Ongkir kurir desa (flat) dan voucher gratis ongkir. Nilainya sama dengan konstanta di dashboard (ONGKIR_FLAT/SUBSIDI_ONGKIR)
-// dan di aplikasi mobile (_kurirFee/_voucherValue); server yang menentukan.
+// Ongkir kurir desa (flat). Nilainya sama dengan konstanta di dashboard (ONGKIR_FLAT) dan di aplikasi mobile (_kurirFee);
+// server yang menentukan. Voucher gratis ongkir diatur admin di tabel `vouchers` (lihat cekVoucher).
 const ONGKIR_KURIR_DESA = Number(process.env.ONGKIR_KURIR_DESA ?? 5000);
-const VOUCHER_GRATIS_ONGKIR = { PANENRAYA: Number(process.env.VOUCHER_PANENRAYA_NILAI ?? 5000) };
 
-function hitungBiaya(opsiPengiriman, kodeVoucher) {
+// `nilaiVoucher` = potongan ongkir (Rp) dari voucher yang SUDAH divalidasi; 0 bila tanpa voucher.
+// Ambil mandiri tidak punya ongkir, jadi potongannya selalu 0 dan voucher tidak terpakai.
+function hitungBiaya(opsiPengiriman, nilaiVoucher = 0) {
   const biayaKirim = opsiPengiriman === "ambil-mandiri" ? 0 : ONGKIR_KURIR_DESA;
-  const nilaiVoucher = VOUCHER_GRATIS_ONGKIR[String(kodeVoucher || "").trim().toUpperCase()] || 0;
-  return { biayaKirim, diskon: Math.min(biayaKirim, nilaiVoucher) };
+  const potongan = Math.max(0, Number(nilaiVoucher) || 0);
+  return { biayaKirim, diskon: Math.min(biayaKirim, potongan) };
 }
 
-module.exports = { MENIT_BAYAR, jenisMetode, hitungBiaya };
+// Cari & validasi voucher di database (kode tidak peka huruf besar/kecil).
+// Mengembalikan { voucher: { kode, nilai, keterangan } } atau { error, status } bila kode tidak dikenal,
+// dinonaktifkan admin, atau sudah lewat masa berlaku. `db` boleh pool atau koneksi transaksi.
+async function cekVoucher(db, kode) {
+  const k = String(kode || "").trim().toUpperCase();
+  if (!k) return { error: "Kode voucher tidak valid.", status: 404 };
+
+  const [rows] = await db.query(
+    "SELECT code, nilai, keterangan, aktif, (berlaku_sampai IS NULL OR berlaku_sampai >= CURDATE()) AS masih_berlaku FROM vouchers WHERE code = ? LIMIT 1",
+    [k]
+  );
+  if (!rows.length) return { error: "Kode voucher tidak valid.", status: 404 };
+
+  const v = rows[0];
+  if (!v.aktif) return { error: "Voucher ini sudah tidak berlaku.", status: 410 };
+  if (!v.masih_berlaku) return { error: "Voucher ini sudah kedaluwarsa.", status: 410 };
+  return { voucher: { kode: v.code, nilai: Number(v.nilai), keterangan: v.keterangan || null } };
+}
+
+// Voucher sekali pakai per pengguna: terpakai bila ada pesanan miliknya dengan voucher itu yang belum dibatalkan.
+// Pesanan yang batal, gagal bayar, atau kedaluwarsa berstatus 'dibatalkan', sehingga vouchernya otomatis kembali.
+// `db` boleh pool atau koneksi transaksi.
+async function voucherSudahDipakai(db, userId, kode) {
+  const [rows] = await db.query(
+    "SELECT id FROM dashboard_orders WHERE user_id = ? AND voucher_code = ? AND status <> 'dibatalkan' LIMIT 1",
+    [userId, kode]
+  );
+  return rows.length > 0;
+}
+
+module.exports = { MENIT_BAYAR, jenisMetode, hitungBiaya, cekVoucher, voucherSudahDipakai };

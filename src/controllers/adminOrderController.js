@@ -1,7 +1,7 @@
 const crypto = require("crypto");
 const { pool } = require("../config/database");
 const midtrans = require("../services/midtransService");
-const { MENIT_BAYAR, jenisMetode, hitungBiaya } = require("../utils/pembayaran");
+const { MENIT_BAYAR, jenisMetode, hitungBiaya, cekVoucher, voucherSudahDipakai } = require("../utils/pembayaran");
 
 const STATUS = new Set(["pending", "perlu-dikemas", "diproses", "siap-jemput", "sedang-dikemas", "dikirim", "diantar", "tiba-di-pos", "komplain", "selesai", "dibatalkan"]);
 
@@ -46,7 +46,7 @@ async function restoreStock(connection, orderId) {
 async function bacaPesanan(db, kondisi = "", params = []) {
   const [rows] = await db.query(
     `SELECT id, order_code AS kode, id_pembayaran AS idPembayaran, user_id AS userId, customer_name AS pembeli,
-       address AS alamat, rt_rw AS rtRw, patokan, drop_point AS dropPoint, opsi_pengiriman AS opsiPengiriman,
+       address AS alamat, rt_rw AS rtRw, patokan, drop_point AS dropPoint, latitude, longitude, opsi_pengiriman AS opsiPengiriman,
        payment_method AS metodeBayar, phone AS telepon, notes AS catatan, status, total,
        tiba_di_pos_pada AS tibaDiPosPada, kurir, komplain, kirim_ulang AS kirimUlang, created_at AS dibuatPada,
        dibatalkan_oleh AS dibatalkanOleh, alasan_batal AS alasanBatal, dibatalkan_pada AS dibatalkanPada,
@@ -91,18 +91,52 @@ async function listOrders(req, res) {
   }
 }
 
+// Titik antar opsional. Keduanya harus ada bersamaan dan berada dalam rentang koordinat bumi.
+function bacaKoordinat(body) {
+  const kosong = (v) => v === undefined || v === null || v === "";
+  const lat = body.latitude, lng = body.longitude;
+  if (kosong(lat) && kosong(lng)) return { latitude: null, longitude: null };
+  const a = Number(lat), b = Number(lng);
+  if (kosong(lat) || kosong(lng) || !Number.isFinite(a) || !Number.isFinite(b) || a < -90 || a > 90 || b < -180 || b > 180) {
+    throw new Error("Koordinat titik antar tidak valid.");
+  }
+  return { latitude: a, longitude: b };
+}
+
 async function createOrder(req, res) {
   const body = req.body || {};
+  // Aplikasi mobile memakai nama field berbahasa Inggris (delivery_option, voucher_code); dashboard memakai nama Indonesia.
+  const opsiPengiriman = body.opsiPengiriman || body.delivery_option || null;
+  const kodeVoucher = body.voucher || body.voucher_code || body.voucherCode || null;
   const items = Array.isArray(body.items) ? body.items : [];
   const privileged = !req.isMobileOrder && req.user?.role === "admin";
 
   if (!body.pembeli && !body.customer_name && !(body.userId || body.user_id)) return res.status(400).json({ success: false, message: "Nama pembeli atau userId wajib diisi." });
   if (!items.length) return res.status(400).json({ success: false, message: "Minimal satu item pesanan wajib diisi." });
-  if (body.opsiPengiriman && !["kurir-desa", "ambil-mandiri"].includes(body.opsiPengiriman)) return res.status(400).json({ success: false, message: "Opsi pengiriman tidak valid." });
+  if (opsiPengiriman && !["kurir-desa", "ambil-mandiri"].includes(opsiPengiriman)) return res.status(400).json({ success: false, message: "Opsi pengiriman tidak valid." });
+
+  let koordinat;
+  try { koordinat = bacaKoordinat(body); } catch (e) { return res.status(400).json({ success: false, message: e.message }); }
 
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
+
+    // Voucher gratis ongkir: sekali pakai per pengguna dan hanya berlaku untuk Kurir Desa.
+    // Memilih Ambil Mandiri tidak memakai voucher (kodenya diabaikan, tetap tersimpan di voucher pengguna).
+    let voucherDipakai = null;
+    let nilaiVoucher = 0;
+    if (req.isMobileOrder && kodeVoucher && (opsiPengiriman || "kurir-desa") === "kurir-desa") {
+      // Voucher diatur admin di tabel `vouchers`: harus aktif dan belum kedaluwarsa.
+      const cek = await cekVoucher(connection, kodeVoucher);
+      if (cek.error) throw new Error(cek.error);
+      // Kunci baris pengguna agar dua pesanan bersamaan tidak sama-sama memakai voucher yang sama.
+      await connection.query("SELECT id FROM users WHERE id = ? FOR UPDATE", [body.userId]);
+      if (await voucherSudahDipakai(connection, body.userId, cek.voucher.kode)) throw new Error("Voucher sudah pernah dipakai dan tidak bisa dipakai lagi.");
+      voucherDipakai = cek.voucher.kode;
+      nilaiVoucher = cek.voucher.nilai;
+    }
+
     let total = 0;
     const normalized = [];
     const stokTersisa = new Map(); // satu produk bisa muncul di beberapa baris: stok dihitung kumulatif
@@ -154,8 +188,8 @@ async function createOrder(req, res) {
     const status = privileged && STATUS.has(body.status) ? body.status : req.isMobileOrder ? (lewatMidtrans ? "pending" : "perlu-dikemas") : "pending";
     const statusBayar = lewatMidtrans ? "menunggu" : metode === "cod" ? "cod" : "lunas";
     // Ongkir & voucher hanya untuk pesanan dari aplikasi pembeli; dihitung server.
-    const { biayaKirim, diskon } = req.isMobileOrder ? hitungBiaya(body.opsiPengiriman || "kurir-desa", body.voucher) : { biayaKirim: 0, diskon: 0 };
-    let customerName = body.pembeli || body.customer_name;
+    const { biayaKirim, diskon } = req.isMobileOrder ? hitungBiaya(opsiPengiriman || "kurir-desa", nilaiVoucher) : { biayaKirim: 0, diskon: 0 };
+    let customerName = body.pembeli || body.customer_name || body.receiver_name;
     const userId = body.userId || body.user_id || null;
     if (!customerName && userId) {
       const [users] = await connection.query("SELECT name FROM users WHERE id = ? LIMIT 1", [userId]);
@@ -165,11 +199,11 @@ async function createOrder(req, res) {
     const [result] = await connection.query(`
       INSERT INTO dashboard_orders
       (order_code, id_pembayaran, user_id, customer_name, address, rt_rw, patokan, drop_point, opsi_pengiriman, payment_method, phone, notes, status, total, biaya_kirim, diskon,
-       payment_status, payment_expires_at, paid_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${lewatMidtrans ? "DATE_ADD(NOW(), INTERVAL ? MINUTE)" : "NULL"}, ${statusBayar === "lunas" ? "NOW()" : "NULL"})
-    `, [orderCode, body.idPembayaran || null, userId, customerName, body.alamat || body.address || null, body.rtRw || null, body.patokan || null,
-      body.dropPoint || body.drop_point || null, body.opsiPengiriman || "kurir-desa", body.metodeBayar || body.payment_method || null, body.telepon || body.phone || null,
-      body.catatan || body.notes || null, status, total, biayaKirim, diskon, statusBayar, ...(lewatMidtrans ? [MENIT_BAYAR] : [])]);
+       latitude, longitude, voucher_code, payment_status, payment_expires_at, paid_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${lewatMidtrans ? "DATE_ADD(NOW(), INTERVAL ? MINUTE)" : "NULL"}, ${statusBayar === "lunas" ? "NOW()" : "NULL"})
+    `, [orderCode, body.idPembayaran || null, userId, customerName, body.alamat || body.address || null, body.rtRw || null, String(body.patokan || body.landmark || "").slice(0, 255) || null,
+      body.dropPoint || body.drop_point || null, opsiPengiriman || "kurir-desa", body.metodeBayar || body.payment_method || null, body.telepon || body.phone || body.receiver_phone || null,
+      body.catatan || body.notes || body.note || null, status, total, biayaKirim, diskon, koordinat.latitude, koordinat.longitude, voucherDipakai, statusBayar, ...(lewatMidtrans ? [MENIT_BAYAR] : [])]);
 
     for (const item of normalized) {
       await connection.query(`
@@ -179,8 +213,10 @@ async function createOrder(req, res) {
       if (item.productId) await connection.query("UPDATE products SET stock = stock - ? WHERE id = ?", [item.quantity, item.productId]);
     }
 
+    if (voucherDipakai) await connection.query("INSERT IGNORE INTO user_vouchers (user_id, code) VALUES (?, ?)", [userId, voucherDipakai]);
+
     await connection.commit();
-    res.status(201).json({ success: true, message: "Pesanan berhasil dibuat.", data: { id: result.insertId, kode: orderCode, total, biayaKirim, diskon, totalBayar: total + biayaKirim - diskon, status, paymentStatus: statusBayar, paymentExpiresInSeconds: lewatMidtrans ? MENIT_BAYAR * 60 : null } });
+    res.status(201).json({ success: true, message: "Pesanan berhasil dibuat.", data: { id: result.insertId, kode: orderCode, voucher: voucherDipakai, total, biayaKirim, diskon, totalBayar: total + biayaKirim - diskon, status, paymentStatus: statusBayar, paymentExpiresInSeconds: lewatMidtrans ? MENIT_BAYAR * 60 : null } });
   } catch (error) {
     await connection.rollback();
     if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ success: false, message: "Kode pesanan sudah dipakai." });

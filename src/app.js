@@ -25,6 +25,8 @@ const cartRoutes = require("./routes/cartRoutes");
 const orderRoutes = require("./routes/orderRoutes");
 const userRoutes = require("./routes/userRoutes");
 const addressRoutes = require("./routes/addressRoutes");
+const voucherRoutes = require("./routes/voucherRoutes");
+const adminVoucherRoutes = require("./routes/adminVoucherRoutes");
 
 const app = express();
 
@@ -85,6 +87,8 @@ app.use("/api/admin/cash", cashRoutes);
 app.use("/api/cash", cashRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/addresses", addressRoutes);
+app.use("/api/vouchers", voucherRoutes);
+app.use("/api/admin/vouchers", adminVoucherRoutes);
 
 app.get("/", (req, res) => {
   res.json({
@@ -113,6 +117,8 @@ app.get("/", (req, res) => {
       cash: "/api/cash",
       uploads: "/uploads",
       addresses: "/api/addresses",
+      vouchers: "/api/vouchers",
+      adminVouchers: "/api/admin/vouchers",
     },
   });
 });

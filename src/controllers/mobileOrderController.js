@@ -10,7 +10,7 @@ const ALASAN_VALID = ["tidak-segar", "tidak-sesuai-timbangan", "kemasan-rusak", 
 async function listMyOrders(req, res) {
   try {
     const [rows] = await pool.query(`
-      SELECT o.id, o.order_code AS order_code, o.user_id, o.customer_name, o.address, o.rt_rw, o.patokan, o.drop_point, o.opsi_pengiriman,
+      SELECT o.id, o.order_code AS order_code, o.user_id, o.customer_name, o.address, o.rt_rw, o.patokan, o.drop_point, o.latitude, o.longitude, o.opsi_pengiriman,
         o.payment_method, o.phone, o.notes, o.status, o.total, o.kurir, o.komplain, o.tiba_di_pos_pada, o.created_at,
         o.alasan_batal, o.dibatalkan_oleh, o.biaya_kirim, o.diskon, o.total + o.biaya_kirim - o.diskon AS total_bayar, o.payment_status, o.payment_type, o.payment_channel, o.paid_at,
         TIMESTAMPDIFF(SECOND, NOW(), o.payment_expires_at) AS payment_expires_in, r.rating AS ulasan_rating

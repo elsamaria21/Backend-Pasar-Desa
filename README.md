@@ -20,3 +20,10 @@ Dashboard mengambil data operasional dari MySQL, bukan data contoh yang ditanam 
 ## CRUD Web Admin dan Mobile
 
 Gunakan `DASHBOARD_API.md` untuk endpoint CRUD bersama produk, kategori, pesanan, kas, dan hasil panen. Web admin dan aplikasi mobile membaca sumber data MySQL yang sama; jangan mengisi database dengan data contoh saat setup.
+
+Run ai : cd ai-service
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python app.py
+

@@ -7,6 +7,12 @@ const router =
 const authMiddleware =
   require("../middleware/authMiddleware");
 
+const scanUpload =
+  require("../middleware/scanUploadMiddleware");
+
+const { scanProducts } =
+  require("../controllers/scanController");
+
 const {
   searchProducts,
   getHistory,
@@ -16,6 +22,15 @@ const {
   deleteHistory,
 } =
   require("../controllers/searchController");
+
+
+// Scan produk dari foto (YOLO ai-service)
+router.post(
+  "/scan",
+  authMiddleware,
+  scanUpload.single("image"),
+  scanProducts
+);
 
 
 // Search

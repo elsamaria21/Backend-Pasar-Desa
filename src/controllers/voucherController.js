@@ -28,8 +28,13 @@ async function listMyVouchers(req, res) {
         ORDER BY uv.claimed_at DESC, uv.id DESC`,
       [req.user.id]
     );
-    const data = [];
-    for (const r of rows) data.push(bentukVoucher(r, await voucherSudahDipakai(pool, req.user.id, r.kode)));
+    // Satu query untuk semua kode yang sudah terpakai (aturan sama dengan voucherSudahDipakai).
+    const [dipakai] = await pool.query(
+      "SELECT DISTINCT voucher_code FROM dashboard_orders WHERE user_id = ? AND voucher_code IS NOT NULL AND status <> 'dibatalkan'",
+      [req.user.id]
+    );
+    const terpakai = new Set(dipakai.map((d) => String(d.voucher_code).toUpperCase()));
+    const data = rows.map((r) => bentukVoucher(r, terpakai.has(String(r.kode).toUpperCase())));
     res.json({ success: true, data });
   } catch (e) {
     console.error("LIST VOUCHERS:", e);

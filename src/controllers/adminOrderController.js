@@ -1,7 +1,21 @@
 const crypto = require("crypto");
 const { pool } = require("../config/database");
 const midtrans = require("../services/midtransService");
+const wallet = require("./walletController");
 const { MENIT_BAYAR, jenisMetode, hitungBiaya, cekVoucher, voucherSudahDipakai } = require("../utils/pembayaran");
+
+// Kesalahan yang disebabkan permintaan pembeli (validasi, stok, voucher): pesannya aman ditampilkan.
+// Kesalahan lain (database, bug) dibalas pesan umum dan dicatat di log server.
+class GalatBisnis extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// Batas pesanan yang menunggu pembayaran per pengguna, dan jendela deteksi pesanan kembar (detik).
+const MAKS_PENDING = Math.max(1, Number(process.env.MAKS_PESANAN_PENDING) || 3);
+const DETIK_KEMBAR = Math.max(0, Number(process.env.DETIK_PESANAN_KEMBAR ?? 15));
 
 const STATUS = new Set(["pending", "perlu-dikemas", "diproses", "siap-jemput", "sedang-dikemas", "dikirim", "diantar", "tiba-di-pos", "komplain", "selesai", "dibatalkan"]);
 
@@ -103,6 +117,42 @@ function bacaKoordinat(body) {
   return { latitude: a, longitude: b };
 }
 
+// Pesanan dari aplikasi: cegah menumpuk pesanan menunggu bayar (stok terkunci) dan pesanan kembar akibat klik ganda.
+// Dipanggil setelah baris pengguna dikunci, jadi dua permintaan bersamaan dari pengguna yang sama berjalan bergantian.
+async function batasiPesananMobile(connection, userId, items) {
+  const [[pending]] = await connection.query(
+    "SELECT COUNT(*) AS n FROM dashboard_orders WHERE user_id = ? AND status = 'pending' AND payment_status = 'menunggu'",
+    [userId]
+  );
+  if (Number(pending.n) >= MAKS_PENDING) {
+    throw new GalatBisnis(`Anda masih punya ${pending.n} pesanan yang menunggu pembayaran. Selesaikan atau batalkan dulu sebelum membuat pesanan baru.`, 429);
+  }
+
+  if (DETIK_KEMBAR > 0) {
+    const tandaPermintaan = items
+      .map((i) => `${Number(i.productId || i.product_id)}:${Number(i.jumlah ?? i.quantity)}`)
+      .sort()
+      .join("|");
+    const [baris] = await connection.query(
+      `SELECT o.id, i.product_id, i.quantity
+         FROM dashboard_orders o JOIN dashboard_order_items i ON i.order_id = o.id
+        WHERE o.user_id = ? AND o.status <> 'dibatalkan' AND o.created_at >= NOW() - INTERVAL ? SECOND
+        ORDER BY o.id, i.id`,
+      [userId, DETIK_KEMBAR]
+    );
+    const perPesanan = new Map();
+    for (const b of baris) {
+      if (!perPesanan.has(b.id)) perPesanan.set(b.id, []);
+      perPesanan.get(b.id).push(`${Number(b.product_id)}:${Number(b.quantity)}`);
+    }
+    for (const daftar of perPesanan.values()) {
+      if (daftar.sort().join("|") === tandaPermintaan) {
+        throw new GalatBisnis("Pesanan yang sama baru saja dibuat. Cek daftar pesanan Anda sebelum memesan lagi.", 409);
+      }
+    }
+  }
+}
+
 async function createOrder(req, res) {
   const body = req.body || {};
   // Aplikasi mobile memakai nama field berbahasa Inggris (delivery_option, voucher_code); dashboard memakai nama Indonesia.
@@ -118,9 +168,20 @@ async function createOrder(req, res) {
   let koordinat;
   try { koordinat = bacaKoordinat(body); } catch (e) { return res.status(400).json({ success: false, message: e.message }); }
 
+  // Metode bayar dari aplikasi harus dikenali; yang tidak dikenali ditolak (bukan diam-diam dianggap COD).
+  const metode = jenisMetode(body.metodeBayar || body.payment_method, { ketat: Boolean(req.isMobileOrder) });
+  if (metode === null) return res.status(400).json({ success: false, message: "Metode pembayaran tidak dikenali. Pilih COD atau pembayaran online (QRIS, transfer/VA, e-wallet, kartu)." });
+
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
+
+    // Pesanan dari aplikasi: kunci baris pengguna agar dua pesanan bersamaan dari akun yang sama berjalan bergantian
+    // (batas pending, pesanan kembar, dan voucher sekali pakai bergantung pada ini).
+    if (req.isMobileOrder) {
+      await connection.query("SELECT id FROM users WHERE id = ? FOR UPDATE", [body.userId]);
+      await batasiPesananMobile(connection, body.userId, items);
+    }
 
     // Voucher gratis ongkir: sekali pakai per pengguna dan hanya berlaku untuk Kurir Desa.
     // Memilih Ambil Mandiri tidak memakai voucher (kodenya diabaikan, tetap tersimpan di voucher pengguna).
@@ -129,10 +190,8 @@ async function createOrder(req, res) {
     if (req.isMobileOrder && kodeVoucher && (opsiPengiriman || "kurir-desa") === "kurir-desa") {
       // Voucher diatur admin di tabel `vouchers`: harus aktif dan belum kedaluwarsa.
       const cek = await cekVoucher(connection, kodeVoucher);
-      if (cek.error) throw new Error(cek.error);
-      // Kunci baris pengguna agar dua pesanan bersamaan tidak sama-sama memakai voucher yang sama.
-      await connection.query("SELECT id FROM users WHERE id = ? FOR UPDATE", [body.userId]);
-      if (await voucherSudahDipakai(connection, body.userId, cek.voucher.kode)) throw new Error("Voucher sudah pernah dipakai dan tidak bisa dipakai lagi.");
+      if (cek.error) throw new GalatBisnis(cek.error);
+      if (await voucherSudahDipakai(connection, body.userId, cek.voucher.kode)) throw new GalatBisnis("Voucher sudah pernah dipakai dan tidak bisa dipakai lagi.");
       voucherDipakai = cek.voucher.kode;
       nilaiVoucher = cek.voucher.nilai;
     }
@@ -141,29 +200,40 @@ async function createOrder(req, res) {
     const normalized = [];
     const stokTersisa = new Map(); // satu produk bisa muncul di beberapa baris: stok dihitung kumulatif
 
+    // Semua produk dikunci sekaligus dan SELALU berurutan menurut id. Dua pesanan yang memuat produk sama dengan
+    // urutan berbeda tidak lagi saling menunggu (deadlock). Urutan item pesanan tetap seperti yang dikirim.
+    const idProduk = [...new Set(items.map((i) => Number(i.productId || i.product_id)).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
+    const produkDikunci = new Map();
+    if (idProduk.length) {
+      const [daftarProduk] = await connection.query(
+        "SELECT id, name, price, stock, unit, tag, is_visible FROM products WHERE id IN (?) ORDER BY id FOR UPDATE",
+        [idProduk]
+      );
+      for (const pr of daftarProduk) produkDikunci.set(Number(pr.id), pr);
+    }
+
     for (const item of items) {
       const productId = item.productId || item.product_id || null;
-      if (!productId && !privileged) throw new Error("Setiap item pesanan harus memiliki productId.");
+      if (!productId && !privileged) throw new GalatBisnis("Setiap item pesanan harus memiliki productId.");
 
       let product = null;
       if (productId) {
-        const [products] = await connection.query("SELECT id, name, price, stock, unit, tag, is_visible FROM products WHERE id = ? FOR UPDATE", [productId]);
-        if (!products.length) throw new Error(`Produk ${productId} tidak ditemukan.`);
-        product = products[0];
-        if (!privileged && !product.is_visible) throw new Error(`Produk ${product.name} tidak tersedia.`);
+        product = produkDikunci.get(Number(productId));
+        if (!product) throw new GalatBisnis(`Produk ${productId} tidak ditemukan.`);
+        if (!privileged && !product.is_visible) throw new GalatBisnis(`Produk ${product.name} tidak tersedia.`);
       }
 
       const quantity = Number(item.jumlah ?? item.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) throw new Error("Jumlah item tidak valid.");
+      if (!Number.isFinite(quantity) || quantity <= 0) throw new GalatBisnis("Jumlah item tidak valid.");
 
       // Harga: dari database. Admin boleh menimpanya (mis. harga negosiasi), pembeli tidak.
       const hargaKlien = item.hargaSatuan ?? item.unit_price;
       const price = privileged && hargaKlien !== undefined ? Number(hargaKlien) : Number(product?.price ?? 0);
-      if (!Number.isFinite(price) || price < 0) throw new Error("Harga item tidak valid.");
+      if (!Number.isFinite(price) || price < 0) throw new GalatBisnis("Harga item tidak valid.");
 
       if (product) {
         const sisa = stokTersisa.has(product.id) ? stokTersisa.get(product.id) : Number(product.stock);
-        if (sisa < quantity) throw new Error(`Stok ${product.name} tidak mencukupi.`);
+        if (sisa < quantity) throw new GalatBisnis(`Stok ${product.name} tidak mencukupi.`);
         stokTersisa.set(product.id, sisa - quantity);
       }
 
@@ -183,12 +253,18 @@ async function createOrder(req, res) {
     const orderCode = privileged && (body.kode || body.order_code) ? body.kode || body.order_code : kodePesanan();
     // Pembayaran lewat Midtrans: pesanan "pending" (stok dikunci) sampai Midtrans mengonfirmasi lunas; baru lanjut "perlu-dikemas".
     // COD dan Saldo PasarDesa tidak lewat gateway sehingga langsung "perlu-dikemas".
-    const metode = jenisMetode(body.metodeBayar || body.payment_method);
     const lewatMidtrans = Boolean(req.isMobileOrder) && metode === "midtrans";
     const status = privileged && STATUS.has(body.status) ? body.status : req.isMobileOrder ? (lewatMidtrans ? "pending" : "perlu-dikemas") : "pending";
     const statusBayar = lewatMidtrans ? "menunggu" : metode === "cod" ? "cod" : "lunas";
     // Ongkir & voucher hanya untuk pesanan dari aplikasi pembeli; dihitung server.
     const { biayaKirim, diskon } = req.isMobileOrder ? hitungBiaya(opsiPengiriman || "kurir-desa", nilaiVoucher) : { biayaKirim: 0, diskon: 0 };
+    const totalBayar = total + biayaKirim - diskon;
+    const bayarDenganSaldo = Boolean(req.isMobileOrder) && metode === "saldo";
+    if (bayarDenganSaldo) {
+      // Baris pengguna sudah terkunci di atas, jadi saldo tidak bisa berubah di antara pengecekan dan pemotongan.
+      const saldo = await wallet.saldoUser(connection, body.userId);
+      if (saldo < totalBayar) throw new GalatBisnis(`Saldo tidak mencukupi. Saldo Anda ${wallet.rupiah(saldo)}, total pesanan ${wallet.rupiah(totalBayar)}.`, 400);
+    }
     let customerName = body.pembeli || body.customer_name || body.receiver_name;
     const userId = body.userId || body.user_id || null;
     if (!customerName && userId) {
@@ -213,14 +289,29 @@ async function createOrder(req, res) {
       if (item.productId) await connection.query("UPDATE products SET stock = stock - ? WHERE id = ?", [item.quantity, item.productId]);
     }
 
+    if (bayarDenganSaldo) await wallet.potongSaldoPesanan(connection, body.userId, orderCode, totalBayar);
+
     if (voucherDipakai) await connection.query("INSERT IGNORE INTO user_vouchers (user_id, code) VALUES (?, ?)", [userId, voucherDipakai]);
+
+    // Produk yang sudah dipesan dikeluarkan dari keranjang server pembeli (gagal membersihkan tidak boleh menggagalkan pesanan).
+    if (req.isMobileOrder && userId) {
+      const idDipesan = normalized.map((n) => n.productId).filter(Boolean);
+      if (idDipesan.length) {
+        try { await connection.query("DELETE FROM carts WHERE user_id = ? AND product_id IN (?)", [userId, idDipesan]); }
+        catch (e) { console.warn("CREATE ORDER: keranjang tidak dibersihkan:", e.message); }
+      }
+    }
 
     await connection.commit();
     res.status(201).json({ success: true, message: "Pesanan berhasil dibuat.", data: { id: result.insertId, kode: orderCode, voucher: voucherDipakai, total, biayaKirim, diskon, totalBayar: total + biayaKirim - diskon, status, paymentStatus: statusBayar, paymentExpiresInSeconds: lewatMidtrans ? MENIT_BAYAR * 60 : null } });
   } catch (error) {
-    await connection.rollback();
+    try { await connection.rollback(); } catch (e) { console.error("CREATE ORDER rollback:", e.message); }
     if (error.code === "ER_DUP_ENTRY") return res.status(409).json({ success: false, message: "Kode pesanan sudah dipakai." });
-    res.status(400).json({ success: false, message: error.message || "Gagal membuat pesanan." });
+    // Pesan validasi (stok, voucher, item) boleh dibaca pembeli; kesalahan database/bug tidak dibocorkan.
+    const bisnis = error instanceof GalatBisnis;
+    if (bisnis) return res.status(error.status || 400).json({ success: false, message: error.message || "Gagal membuat pesanan." });
+    console.error("CREATE ORDER:", error);
+    res.status(500).json({ success: false, message: "Gagal membuat pesanan. Silakan coba lagi." });
   } finally { connection.release(); }
 }
 
@@ -273,7 +364,7 @@ async function terapkanUpdate(kondisi, body, userId) {
     await connection.beginTransaction();
     const milik = userId ? " AND user_id = ?" : "";
     const [beforeRows] = await connection.query(
-      `SELECT id, status, total, order_code, komplain, payment_status FROM dashboard_orders WHERE ${kondisi.sql}${milik} FOR UPDATE`,
+      `SELECT id, status, total, order_code, komplain, payment_status, midtrans_transaction_id FROM dashboard_orders WHERE ${kondisi.sql}${milik} FOR UPDATE`,
       userId ? [kondisi.value, userId] : [kondisi.value]
     );
     if (!beforeRows.length) {
@@ -297,6 +388,17 @@ async function terapkanUpdate(kondisi, body, userId) {
 
     await connection.query(`UPDATE dashboard_orders SET ${fields.join(", ")} WHERE id = ?`, [...values, id]);
 
+    // Komplain disetujui (status komplain berubah menjadi "selesai"): dana item yang di-refund otomatis kembali ke
+    // Saldo Dompet pembeli bila pesanan dibayar dengan saldo. Komplain yang baru diajukan/diteruskan tidak memicu apa pun.
+    if (body.komplain && typeof body.komplain === "object" && body.komplain.status === "selesai") {
+      let lama = before.komplain;
+      if (typeof lama === "string") { try { lama = JSON.parse(lama); } catch { lama = null; } }
+      if (lama?.status !== "selesai") {
+        const jumlah = nilaiRefund(body.komplain);
+        if (jumlah > 0) await wallet.kembalikanSaldoKomplain(connection, before.order_code, jumlah);
+      }
+    }
+
     // Selesai → catat penjualan ke kas, sekali per pesanan. Yang dicatat nilai BERSIH: total dikurangi item yang
     // di-refund pada komplain (komplain terbaru dari body, atau yang sudah tersimpan).
     if (statusBaru === "selesai" && before.status !== "selesai") {
@@ -315,6 +417,7 @@ async function terapkanUpdate(kondisi, body, userId) {
     // Dibatalkan → stok kembali; bila sebelumnya selesai, kas dikoreksi sebesar yang pernah dicatat.
     if (statusBaru === "dibatalkan" && before.status !== "dibatalkan") {
       await restoreStock(connection, id);
+      await wallet.kembalikanSaldoPesanan(connection, before.order_code); // pesanan yang dibayar saldo: dana kembali ke dompet
       if (before.status === "selesai") {
         const [dicatat] = await connection.query("SELECT amount FROM dashboard_cash_transactions WHERE reference_code = ? LIMIT 1", [`PESANAN-${id}`]);
         const reference = `PESANAN-${id}-BATAL`;
@@ -329,6 +432,11 @@ async function terapkanUpdate(kondisi, body, userId) {
     }
 
     await connection.commit();
+    // Pesanan Midtrans yang sudah dibayar lalu dibatalkan: dana harus dikembalikan. Dicatat agar muncul di daftar perlu-refund.
+    if (statusBaru === "dibatalkan" && before.status !== "dibatalkan" && before.payment_status === "lunas" && before.midtrans_transaction_id) {
+      console.warn(`PAYMENT: ${before.order_code} dibatalkan setelah dibayar. Refund diperlukan.`);
+      await catatAdmin(pool, before.order_code, "perlu-refund", body.alasanBatal ? String(body.alasanBatal).slice(0, 200) : null);
+    }
     // Tagihan yang belum dibayar ikut dibatalkan di Midtrans supaya tidak bisa dibayar setelah pesanan batal (best-effort).
     if (statusBaru === "dibatalkan" && before.payment_status === "menunggu") {
       midtrans.batalkan(before.order_code).catch((e) => console.warn("MIDTRANS CANCEL:", e.message));
@@ -346,6 +454,57 @@ async function terapkanUpdate(kondisi, body, userId) {
 async function updateOrder(req, res) {
   const hasil = await terapkanUpdate(kondisiId(req.params.id), req.body || {});
   res.status(hasil.code).json(hasil.body);
+}
+
+// Catatan audit tindakan admin terkait uang (refund). Gagal mencatat tidak boleh menggagalkan tindakan utamanya.
+async function catatAdmin(db, orderCode, hasil, catatan) {
+  try {
+    await db.query(
+      "INSERT INTO payment_notifications (order_code, transaction_status, sumber, hasil, raw) VALUES (?, ?, 'admin', ?, ?)",
+      [orderCode, "admin", hasil, JSON.stringify({ catatan: catatan || null })]
+    );
+  } catch (e) {
+    console.error("CATAT ADMIN:", e.message);
+  }
+}
+
+// Pesanan yang sudah dibayar lewat Midtrans tetapi dibatalkan: dana pembeli harus dikembalikan (manual di dashboard Midtrans).
+async function listPerluRefund(req, res) {
+  try {
+    const data = await bacaPesanan(pool, "WHERE payment_status = 'lunas' AND status = 'dibatalkan' AND midtrans_transaction_id IS NOT NULL");
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error("ADMIN LIST PERLU REFUND:", error);
+    res.status(500).json({ success: false, message: "Gagal mengambil daftar pesanan yang perlu refund." });
+  }
+}
+
+// Menandai refund sudah dilakukan (payment_status → dikembalikan). Hanya untuk pesanan dibatalkan yang sudah lunas.
+async function tandaiRefund(req, res) {
+  const kondisi = kondisiId(req.params.id);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.query(`SELECT id, order_code, status, payment_status FROM dashboard_orders WHERE ${kondisi.sql} FOR UPDATE`, [kondisi.value]);
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: "Pesanan tidak ditemukan." });
+    }
+    const o = rows[0];
+    if (o.status !== "dibatalkan" || o.payment_status !== "lunas") {
+      await connection.rollback();
+      return res.status(409).json({ success: false, message: "Hanya pesanan dibatalkan yang sudah dibayar yang bisa ditandai refund." });
+    }
+    await connection.query("UPDATE dashboard_orders SET payment_status = 'dikembalikan' WHERE id = ?", [o.id]);
+    await catatAdmin(connection, o.order_code, "refund-manual-selesai", String(req.body?.catatan || "").slice(0, 200));
+    await connection.commit();
+    const [terbaru] = await bacaPesanan(pool, "WHERE id = ?", [o.id]);
+    res.json({ success: true, message: "Refund ditandai selesai.", data: terbaru });
+  } catch (error) {
+    try { await connection.rollback(); } catch (e) { /* abaikan */ }
+    console.error("ADMIN REFUND:", error);
+    res.status(500).json({ success: false, message: "Gagal menandai refund." });
+  } finally { connection.release(); }
 }
 
 async function deleteOrder(req, res) {
@@ -374,4 +533,4 @@ async function deleteOrder(req, res) {
   } finally { connection.release(); }
 }
 
-module.exports = { listOrders, createOrder, updateOrder, deleteOrder, restoreStock, bolehPindah, nilaiRefund, terapkanUpdate, kondisiId };
+module.exports = { listOrders, createOrder, updateOrder, deleteOrder, listPerluRefund, tandaiRefund, restoreStock, bolehPindah, nilaiRefund, terapkanUpdate, kondisiId };

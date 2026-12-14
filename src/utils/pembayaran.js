@@ -5,15 +5,21 @@ const MENIT_BAYAR = Number(process.env.PAYMENT_WINDOW_MINUTES) || 15;
 
 // Teks metode bayar dari aplikasi → jenis yang dipahami server.
 //   cod      : bayar di tempat
-//   saldo    : Saldo PasarDesa (dompet di aplikasi; belum ada ledger server → dianggap lunas, lihat catatan analisis)
-//   midtrans : QRIS / VA / e-wallet / kartu lewat Snap ("QRIS" tetap diterima agar aplikasi lama tidak rusak)
-function jenisMetode(teks) {
-  const t = String(teks || "").toUpperCase();
-  if (t.includes("COD")) return "cod";
+//   saldo    : Saldo PasarDesa (dompet di aplikasi). Saldo tersimpan di server (wallet_transactions): pesanan memotong
+//              saldo dalam transaksi yang sama dengan pembuatan pesanan, dan pembatalan mengembalikannya.
+//   midtrans : QRIS / VA / e-wallet / kartu lewat Snap
+// Dengan { ketat: true } teks yang tidak dikenali menghasilkan null (pemanggil menolak pesanan), bukan diam-diam jadi COD.
+// Teks kosong tetap dianggap COD agar aplikasi lama tanpa isian ini tidak rusak.
+const KATA_MIDTRANS = /MIDTRANS|QRIS|TRANSFER|\bVA\b|VIRTUAL|E-?WALLET|GOPAY|OVO|\bDANA\b|SHOPEE|LINKAJA|KARTU|KREDIT|CREDIT|DEBIT|\bBANK\b|\bBCA\b|\bBNI\b|\bBRI\b|MANDIRI|PERMATA/;
+function jenisMetode(teks, { ketat = false } = {}) {
+  const t = String(teks || "").trim().toUpperCase();
+  if (!t) return "cod";
+  if (t.includes("COD") || t.includes("BAYAR DI TEMPAT") || t.includes("TUNAI")) return "cod";
   if (t.includes("SALDO")) return "saldo";
-  if (t.includes("MIDTRANS") || t.includes("QRIS") || t.includes("TRANSFER") || t.includes("VA")) return "midtrans";
-  return "cod";
+  if (KATA_MIDTRANS.test(t)) return "midtrans";
+  return ketat ? null : "cod";
 }
+
 
 // Ongkir kurir desa (flat). Nilainya sama dengan konstanta di dashboard (ONGKIR_FLAT) dan di aplikasi mobile (_kurirFee);
 // server yang menentukan. Voucher gratis ongkir diatur admin di tabel `vouchers` (lihat cekVoucher).

@@ -27,3 +27,15 @@ py -m venv .venv
 pip install -r requirements.txt
 python app.py
 
+
+## Database online (TiDB Cloud)
+
+Backend membaca koneksi dari `.env` (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `DB_SSL`) dan tidak lagi memakai MySQL lokal. Langkah lengkap: `database/PINDAH_KE_TIDB.md`. Perintah: `npm run db:migrate`, `npm run db:verify`, `npm run db:smoke`, `npm test`.
+
+## Alur pemesanan: aturan penting
+
+- **Metode bayar** dari aplikasi harus dikenali (COD, QRIS/transfer/VA/e-wallet/kartu). Yang tidak dikenali ditolak (400), bukan diam-diam dianggap COD.
+- **Saldo PasarDesa** ditolak sampai server punya pencatatan saldo. Hanya nyalakan dengan `SALDO_PASARDESA_AKTIF=true` bila Anda paham pesanan saldo dianggap lunas tanpa pemotongan di server.
+- **Batas pesanan**: maksimal `MAKS_PESANAN_PENDING` pesanan menunggu bayar per pengguna, pesanan identik dalam `DETIK_PESANAN_KEMBAR` detik ditolak (klik ganda), dan `ORDER_RATE_LIMIT_PER_MINUTE` percobaan per menit.
+- **Refund**: pesanan Midtrans yang sudah dibayar lalu dibatalkan muncul di `GET /api/admin/orders/perlu-refund`. Setelah dana dikembalikan lewat dashboard Midtrans, tandai dengan `POST /api/admin/orders/:id/refund` (body opsional `{ "catatan": "..." }`). Jejaknya tersimpan di `payment_notifications` (sumber `admin`).
+- **Jalur lama** `/api/order-management` mati secara bawaan (`LEGACY_ORDER_API=false`).

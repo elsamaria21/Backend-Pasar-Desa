@@ -319,7 +319,7 @@ CREATE TABLE IF NOT EXISTS payment_notifications (
   status_code VARCHAR(10) NULL,
   gross_amount VARCHAR(30) NULL,
   payment_type VARCHAR(40) NULL,
-  sumber ENUM('webhook','sinkron','sweeper') NOT NULL DEFAULT 'webhook',
+  sumber ENUM('webhook','sinkron','sweeper','admin') NOT NULL DEFAULT 'webhook',
   hasil VARCHAR(60) NULL,
   raw JSON NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -393,7 +393,8 @@ SET @q = IF((SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA 
 PREPARE st FROM @q; EXECUTE st; DEALLOCATE PREPARE st;
 
 -- Stok desimal agar pesanan pecahan (mis. 2,5 kg) tidak dibulatkan (MODIFY aman diulang).
-ALTER TABLE products MODIFY stock DECIMAL(15,3) NOT NULL DEFAULT 0, MODIFY max_stock DECIMAL(15,3) NOT NULL DEFAULT 0;
+ALTER TABLE products MODIFY stock DECIMAL(15,3) NOT NULL DEFAULT 0;
+ALTER TABLE products MODIFY max_stock DECIMAL(15,3) NOT NULL DEFAULT 0;
 
 -- ---- dashboard_orders (pesanan, pembatalan) ----
 SET @q = IF((SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'dashboard_orders' AND COLUMN_NAME = 'phone') = 0,

@@ -18,6 +18,15 @@ function q(sql, params = []) {
 
   // --- pengguna & pesanan ---
   if (/^SELECT id FROM users WHERE id = \? FOR UPDATE/.test(s)) { db.locks++; return [[{ id: params[0] }]]; }
+  if (/^SELECT COUNT\(\*\) AS n FROM dashboard_orders WHERE user_id = \? AND status = 'pending'/.test(s)) {
+    return [[{ n: db.orders.filter(o => o.user_id === params[0] && o.status === "pending").length }]];
+  }
+  if (/^SELECT o\.id, i\.product_id, i\.quantity FROM dashboard_orders o JOIN dashboard_order_items i/.test(s)) return [[]]; // tanpa pesanan kembar
+  if (/^DELETE FROM carts/.test(s)) return [{}];
+  if (/^SELECT DISTINCT voucher_code FROM dashboard_orders WHERE user_id = \?/.test(s)) {
+    const kode = [...new Set(db.orders.filter(o => o.user_id === params[0] && o.voucher_code && o.status !== "dibatalkan").map(o => o.voucher_code))];
+    return [kode.map(k => ({ voucher_code: k }))];
+  }
   if (/^SELECT id FROM dashboard_orders WHERE user_id = \? AND voucher_code = \? AND status <> 'dibatalkan'/.test(s)) {
     return [db.orders.filter(o => o.user_id === params[0] && o.voucher_code === params[1] && o.status !== "dibatalkan")];
   }

@@ -1,6 +1,7 @@
 const { pool } = require("../config/database");
 const midtrans = require("../services/midtransService");
 const { restoreStock, kondisiId } = require("./adminOrderController");
+const wallet = require("./walletController");
 
 // Catatan audit setiap notifikasi/sinkronisasi (gagal mencatat tidak boleh menggagalkan pembayaran).
 async function catat(db, orderCode, data, sumber, hasil) {
@@ -196,7 +197,10 @@ async function notifikasi(req, res) {
       console.warn("MIDTRANS: konfirmasi status gagal, memakai isi notifikasi:", e.message);
     }
 
-    const hasil = await terapkanStatusPembayaran(n.order_id, data, "webhook");
+    // Kode berawalan TOP- adalah isi saldo dompet, bukan pesanan.
+    const hasil = String(n.order_id).startsWith("TOP-")
+      ? await wallet.terapkanTopup(n.order_id, data, "webhook")
+      : await terapkanStatusPembayaran(n.order_id, data, "webhook");
     // Selalu 200 untuk notifikasi sah (termasuk order tak dikenal / uji coba dashboard Midtrans) agar tidak diulang terus.
     res.json({ success: true, hasil: hasil.hasil });
   } catch (e) {
@@ -296,7 +300,21 @@ function jalankanSweeper() {
   timerSweeper = setInterval(async () => {
     if (berjalan) return;
     berjalan = true;
-    try { await sapuPesananKedaluwarsa(); } catch (e) { console.error("SWEEPER:", e.message); } finally { berjalan = false; }
+    // Kunci tingkat database: bila ada beberapa server menjalankan penyapu, hanya satu yang bekerja pada satu waktu.
+    let koneksiKunci = null;
+    try {
+      koneksiKunci = await pool.getConnection();
+      const [[{ dapat }]] = await koneksiKunci.query("SELECT GET_LOCK('pasardesa_sweeper', 0) AS dapat");
+      if (Number(dapat) === 1) await sapuPesananKedaluwarsa();
+    } catch (e) {
+      console.error("SWEEPER:", e.message);
+    } finally {
+      if (koneksiKunci) {
+        try { await koneksiKunci.query("SELECT RELEASE_LOCK('pasardesa_sweeper')"); } catch (e) { /* koneksi putus: kunci lepas otomatis */ }
+        koneksiKunci.release();
+      }
+      berjalan = false;
+    }
   }, 60_000);
   timerSweeper.unref();
 }

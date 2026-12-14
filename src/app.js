@@ -13,6 +13,7 @@ const categoryRoutes = require("./routes/categoryRoutes");
 
 const adminOrderRoutes = require("./routes/adminOrderRoutes");
 const adminReviewRoutes = require("./routes/adminReviewRoutes");
+const walletRoutes = require("./routes/walletRoutes");
 const complaintRoutes = require("./routes/complaintRoutes");
 const adminComplaintRoutes = require("./routes/adminComplaintRoutes");
 const uploadRoutes = require("./routes/uploadRoutes");
@@ -74,12 +75,16 @@ app.use("/api/complaints", complaintRoutes);
 app.use("/api/uploads", uploadRoutes);
 
 app.use("/api/orders", mobileOrderRoutes);
+app.use("/api/wallet", walletRoutes);
 
 // Pembayaran Midtrans (Snap + webhook)
 app.use("/api/payments", paymentRoutes);
 
 // Additional order management
-app.use("/api/order-management", orderRoutes);
+// Jalur lama (tabel orders/order_details): tidak lewat Midtrans, voucher, maupun dashboard. Mati kecuali LEGACY_ORDER_API=true.
+if (String(process.env.LEGACY_ORDER_API || "").trim().toLowerCase() === "true") {
+  app.use("/api/order-management", orderRoutes);
+}
 
 app.use("/api/cart", cartRoutes);
 

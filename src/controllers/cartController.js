@@ -49,6 +49,27 @@ async function addToCart(req, res) {
       });
     }
 
+    const idProduk = Number(product_id);
+    const jumlah = Number(quantity);
+    if (!Number.isInteger(idProduk) || idProduk <= 0 || !Number.isFinite(jumlah) || jumlah <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Produk atau quantity tidak valid'
+      });
+    }
+
+    // Produk harus ada, tampil, dan stoknya cukup (termasuk yang sudah ada di keranjang).
+    const [produk] = await db.query(
+      'SELECT id, name, stock, is_visible FROM products WHERE id = ?',
+      [idProduk]
+    );
+    if (produk.length === 0 || !produk[0].is_visible) {
+      return res.status(404).json({
+        success: false,
+        message: 'Produk tidak tersedia'
+      });
+    }
+
     const [existing] = await db.query(
       `SELECT id, quantity
        FROM carts
@@ -59,13 +80,21 @@ async function addToCart(req, res) {
       ]
     );
 
+    const sudahDiKeranjang = existing.length > 0 ? Number(existing[0].quantity) : 0;
+    if (sudahDiKeranjang + jumlah > Number(produk[0].stock)) {
+      return res.status(400).json({
+        success: false,
+        message: `Stok ${produk[0].name} tidak mencukupi`
+      });
+    }
+
     if (existing.length > 0) {
       await db.query(
         `UPDATE carts
          SET quantity = quantity + ?
          WHERE id = ?`,
         [
-          quantity,
+          jumlah,
           existing[0].id
         ]
       );
@@ -76,8 +105,8 @@ async function addToCart(req, res) {
          VALUES (?, ?, ?)`,
         [
           req.user.id,
-          product_id,
-          quantity
+          idProduk,
+          jumlah
         ]
       );
     }
@@ -101,10 +130,31 @@ async function updateCart(req, res) {
     const { id } = req.params;
     const { quantity } = req.body;
 
-    if (!quantity || quantity < 1) {
+    const jumlah = Number(quantity);
+    if (!Number.isFinite(jumlah) || jumlah <= 0) {
       return res.status(400).json({
         success: false,
         message: 'Quantity tidak valid'
+      });
+    }
+
+    const [baris] = await db.query(
+      `SELECT c.id, p.name, p.stock, p.is_visible
+       FROM carts c
+       JOIN products p ON p.id = c.product_id
+       WHERE c.id = ? AND c.user_id = ?`,
+      [id, req.user.id]
+    );
+    if (baris.length === 0 || !baris[0].is_visible) {
+      return res.status(404).json({
+        success: false,
+        message: 'Item keranjang tidak ditemukan'
+      });
+    }
+    if (jumlah > Number(baris[0].stock)) {
+      return res.status(400).json({
+        success: false,
+        message: `Stok ${baris[0].name} tidak mencukupi`
       });
     }
 
@@ -113,7 +163,7 @@ async function updateCart(req, res) {
        SET quantity = ?
        WHERE id = ? AND user_id = ?`,
       [
-        quantity,
+        jumlah,
         id,
         req.user.id
       ]

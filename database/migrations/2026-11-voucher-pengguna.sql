@@ -4,7 +4,9 @@
 --  * user_vouchers                 : voucher yang disimpan pengguna (diklaim), tetap tersimpan walau belum terpakai.
 -- Jalankan sekali.
 ALTER TABLE dashboard_orders
-  ADD COLUMN voucher_code VARCHAR(40) NULL,
+  ADD COLUMN voucher_code VARCHAR(40) NULL;
+
+ALTER TABLE dashboard_orders
   ADD INDEX idx_dashboard_orders_user_voucher (user_id, voucher_code);
 
 CREATE TABLE IF NOT EXISTS user_vouchers (

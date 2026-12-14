@@ -4,6 +4,7 @@ const midtrans = require("../services/midtransService");
 const { terapkanStatusPembayaran } = require("./paymentController");
 
 const { normalisasiFoto } = require("../utils/evidence");
+const wallet = require("./walletController");
 
 const ALASAN_VALID = ["tidak-segar", "tidak-sesuai-timbangan", "kemasan-rusak", "tidak-sesuai-pesanan", "lainnya"];
 
@@ -13,17 +14,24 @@ async function listMyOrders(req, res) {
       SELECT o.id, o.order_code AS order_code, o.user_id, o.customer_name, o.address, o.rt_rw, o.patokan, o.drop_point, o.latitude, o.longitude, o.opsi_pengiriman,
         o.payment_method, o.phone, o.notes, o.status, o.total, o.kurir, o.komplain, o.tiba_di_pos_pada, o.created_at,
         o.alasan_batal, o.dibatalkan_oleh, o.biaya_kirim, o.diskon, o.total + o.biaya_kirim - o.diskon AS total_bayar, o.payment_status, o.payment_type, o.payment_channel, o.paid_at,
-        TIMESTAMPDIFF(SECOND, NOW(), o.payment_expires_at) AS payment_expires_in, r.rating AS ulasan_rating
+        TIMESTAMPDIFF(SECOND, NOW(), o.payment_expires_at) AS payment_expires_in, r.rating AS ulasan_rating,
+        r.tags AS ulasan_tags, r.note AS ulasan_note, r.courier_liked AS ulasan_courier_liked, r.item_ratings AS ulasan_item_ratings
       FROM dashboard_orders o LEFT JOIN order_reviews r ON r.order_id = o.id
       WHERE o.user_id = ? ORDER BY o.created_at DESC, o.id DESC
     `, [req.user.id]);
-    for (const order of rows) {
+    // Satu query item untuk semua pesanan (bukan satu per pesanan): penting saat database ada di jaringan lain.
+    const perPesanan = new Map();
+    if (rows.length) {
       const [items] = await pool.query(`
-        SELECT product_id, product_name, quantity, unit, unit_price AS price, subtotal, tag
-        FROM dashboard_order_items WHERE order_id = ? ORDER BY id
-      `, [order.id]);
-      order.items = items;
+        SELECT order_id, product_id, product_name, quantity, unit, unit_price AS price, subtotal, tag
+        FROM dashboard_order_items WHERE order_id IN (?) ORDER BY id
+      `, [rows.map((r) => r.id)]);
+      for (const { order_id: orderId, ...item } of items) {
+        if (!perPesanan.has(orderId)) perPesanan.set(orderId, []);
+        perPesanan.get(orderId).push(item);
+      }
     }
+    for (const order of rows) order.items = perPesanan.get(order.id) || [];
     res.json({ success: true, data: rows });
   } catch (e) {
     console.error("MOBILE LIST ORDERS:", e);
@@ -55,11 +63,11 @@ async function cancelMyOrder(req, res) {
   // Tagihan Midtrans yang masih menunggu: pastikan belum dibayar sebelum dibatalkan, lalu batalkan juga di Midtrans.
   try {
     const [cek] = await pool.query(
-      "SELECT order_code, payment_status, midtrans_token FROM dashboard_orders WHERE " + k.sql + " AND user_id = ? LIMIT 1",
+      "SELECT order_code, payment_status, midtrans_token, midtrans_transaction_id FROM dashboard_orders WHERE " + k.sql + " AND user_id = ? LIMIT 1",
       [k.value, req.user.id]
     );
     const o = cek[0];
-    if (o && o.payment_status === "lunas" && o.midtrans_token) {
+    if (o && o.payment_status === "lunas" && (o.midtrans_token || o.midtrans_transaction_id)) {
       return res.status(409).json({ success: false, message: "Pesanan sudah dibayar. Hubungi BUMDes untuk pembatalan dan pengembalian dana." });
     }
     if (o && o.payment_status === "menunggu" && o.midtrans_token) {
@@ -78,7 +86,7 @@ async function cancelMyOrder(req, res) {
   try {
     await connection.beginTransaction();
     const [rows] = await connection.query(
-      `SELECT id FROM dashboard_orders WHERE ${k.sql} AND user_id = ? AND status IN ('pending','perlu-dikemas') FOR UPDATE`,
+      `SELECT id, order_code FROM dashboard_orders WHERE ${k.sql} AND user_id = ? AND status IN ('pending','perlu-dikemas') FOR UPDATE`,
       [k.value, req.user.id]
     );
     if (!rows.length) {
@@ -92,6 +100,7 @@ async function cancelMyOrder(req, res) {
       [alasan, rows[0].id]
     );
     await restoreStock(connection, rows[0].id); // stok yang dipesan dikembalikan
+    await wallet.kembalikanSaldoPesanan(connection, rows[0].order_code); // dibayar saldo → dana kembali ke dompet
     await connection.commit();
     res.json({ success: true, message: "Pesanan dibatalkan." });
   } catch (e) {

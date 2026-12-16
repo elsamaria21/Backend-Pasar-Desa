@@ -9,6 +9,10 @@ const AI_URL = (process.env.AI_SERVICE_URL || "http://127.0.0.1:5001").replace(/
 const AI_TIMEOUT_MS = Number(process.env.AI_SERVICE_TIMEOUT_MS) || 30000;
 const MIN_CONFIDENCE = Number(process.env.SCAN_MIN_CONFIDENCE) || 0.4;
 const MAX_RESULTS = 20;
+// Deteksi yang confidence-nya kurang dari sekian kali deteksi terbaik dibuang. Semua model YOLO
+// dijalankan pada setiap foto, jadi model yang tidak relevan sering memberi deteksi lemah (>= 0,4).
+// 0 = nonaktif.
+const REL_CONFIDENCE = Number(process.env.SCAN_REL_CONFIDENCE ?? 0.5);
 
 // Pembatas sederhana (in-memory): inferensi YOLO memakai CPU/GPU, jadi jangan sampai dibanjiri.
 const MAX_CONCURRENT = Number(process.env.SCAN_MAX_CONCURRENT) || 3;
@@ -67,6 +71,9 @@ async function callAiService(file) {
     if (response.status === 400 || response.status === 413) {
       throw new ScanError(400, body?.message || "Foto tidak dapat diproses.");
     }
+    if (response.status === 503 && body?.message && /sibuk/i.test(body.message)) {
+      throw new ScanError(503, "Layanan scan sedang sibuk. Coba lagi sebentar.");
+    }
     throw new ScanError(502, "Layanan scan foto mengalami gangguan.");
   }
 
@@ -84,7 +91,9 @@ function pickDetections(predictions) {
       best.set(key, { class_name: p.class_name, model: p.model, confidence });
     }
   }
-  return [...best.values()].sort((a, b) => b.confidence - a.confidence).slice(0, 10);
+  const sorted = [...best.values()].sort((a, b) => b.confidence - a.confidence);
+  const floor = sorted.length ? Math.max(MIN_CONFIDENCE, sorted[0].confidence * REL_CONFIDENCE) : MIN_CONFIDENCE;
+  return sorted.filter((d) => d.confidence >= floor).slice(0, 10);
 }
 
 async function scanProducts(req, res) {
@@ -94,17 +103,21 @@ async function scanProducts(req, res) {
     return res.status(400).json({ success: false, message: "Foto wajib diunggah (field: image)." });
   }
 
-  if (overRateLimit(userId)) {
-    return res.status(429).json({ success: false, message: "Terlalu banyak scan. Tunggu semenit lalu coba lagi." });
-  }
-
+  // Cek "sibuk" dulu: pengguna yang ditolak karena server penuh tidak boleh kehilangan jatah scan-nya.
   if (inFlight >= MAX_CONCURRENT) {
     return res.status(503).json({ success: false, message: "Layanan scan sedang sibuk. Coba lagi sebentar." });
+  }
+
+  if (overRateLimit(userId)) {
+    return res.status(429).json({ success: false, message: "Terlalu banyak scan. Tunggu semenit lalu coba lagi." });
   }
 
   inFlight += 1;
   try {
     const ai = await callAiService(req.file);
+    if (Array.isArray(ai.skipped_models) && ai.skipped_models.length) {
+      console.warn("SCAN: model dilewati:", JSON.stringify(ai.skipped_models));
+    }
     const detections = pickDetections(ai.predictions);
 
     if (!detections.length) {

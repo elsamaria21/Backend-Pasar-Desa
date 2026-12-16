@@ -108,10 +108,14 @@ const NOISE_WORDS = new Set([
 const GENERIC_ID = new Set([
   "merah", "hijau", "kuning", "putih", "hitam", "keriting", "besar", "kecil",
   "segar", "busuk", "matang", "mentah", "muda", "tua",
+  // Kata dari nama kelas model penyakit/kualitas (cabai.pt: "Buah sehat", "Daun sehat";
+  // jenis_beras.pt: "Beras-Tidak-Layak"). Sendirian tidak boleh mencari produk ("buah" -> Buah Naga).
+  "sehat", "tidak", "layak", "buah", "daun",
 ]);
 
 function normalizeLabel(label) {
   return String(label || "")
+    .replace(/([a-z])([A-Z])/g, "$1 $2") // "GoodOnion" -> "Good Onion"
     .toLowerCase()
     .replace(/[_\-./]+/g, " ")
     .replace(/[^a-z0-9\s]/g, " ")
@@ -120,7 +124,8 @@ function normalizeLabel(label) {
 }
 
 function isMeaningful(text) {
-  return text.length >= 3 && !/^\d+$/.test(text);
+  // Kata berangka ("0", "good1", "good2") adalah nomor kelas dataset, bukan nama produk.
+  return text.length >= 3 && !/\d/.test(text);
 }
 
 function expandId(term) {
@@ -148,19 +153,28 @@ function termsFromLabel(label) {
 
   const out = new Set();
 
-  // Kata tunggal: terjemahkan bila ada di kamus, selain itu anggap sudah bahasa Indonesia
-  // (kecuali kata sifat generik).
-  for (const word of words) {
-    if (EN_TO_ID[word]) addTranslated(out, word);
-    else if (!GENERIC_ID.has(word)) expandId(word).forEach((x) => out.add(x));
-  }
-
-  // Frasa dua kata berurutan ("cabai keriting", "bawang merah"), kecuali bila keduanya generik.
+  // Frasa dua kata berurutan ("cabai keriting", "bell pepper"). Bila frasa ada di kamus, kedua
+  // katanya dianggap terpakai agar tidak diterjemahkan lagi sendiri-sendiri
+  // ("red bell pepper" tidak boleh ikut mencari "cabai" lewat kata "pepper").
+  const used = new Set();
   for (let i = 0; i < words.length - 1; i++) {
     const pair = `${words[i]} ${words[i + 1]}`;
-    if (EN_TO_ID[pair]) addTranslated(out, pair);
-    else if (!(GENERIC_ID.has(words[i]) && GENERIC_ID.has(words[i + 1]))) out.add(pair);
+    if (EN_TO_ID[pair]) {
+      addTranslated(out, pair);
+      used.add(i);
+      used.add(i + 1);
+    } else if (!(GENERIC_ID.has(words[i]) && GENERIC_ID.has(words[i + 1]))) {
+      out.add(pair);
+    }
   }
+
+  // Kata tunggal: terjemahkan bila ada di kamus, selain itu anggap sudah bahasa Indonesia
+  // (kecuali kata sifat generik).
+  words.forEach((word, i) => {
+    if (used.has(i)) return;
+    if (EN_TO_ID[word]) addTranslated(out, word);
+    else if (!GENERIC_ID.has(word)) expandId(word).forEach((x) => out.add(x));
+  });
 
   // Frasa utuh bila lebih dari dua kata.
   if (words.length > 2) out.add(words.join(" "));
@@ -222,7 +236,11 @@ function scoreProduct(product, terms) {
 
   for (const { term, weight } of terms) {
     let hit = 0;
-    if (containsWord(name, term)) hit = 1.0;
+    if (containsWord(name, term)) {
+      // Nama yang diawali kata kunci ("Beras Putih ...") lebih relevan daripada yang hanya
+      // memuatnya di tengah ("Jamu Kunyit Asam dan Beras Kencur").
+      hit = name === term || name.startsWith(`${term} `) ? 1.15 : 1.0;
+    }
     else if (containsWord(tag, term) || containsWord(category, term)) hit = 0.5;
     else if (containsWord(description, term)) hit = 0.25;
 
@@ -237,15 +255,19 @@ function scoreProduct(product, terms) {
   return { score, matched: [...matched] };
 }
 
-function rankProducts(products, terms, limit = 20) {
-  return products
+// minRelative: buang produk yang skornya jauh di bawah produk teratas (kecocokan sampingan
+// dari deteksi lemah / kata di deskripsi). 0 = nonaktif.
+function rankProducts(products, terms, limit = 20, minRelative = 0.70) {
+  const scored = products
     .map((product) => {
       const { score, matched } = scoreProduct(product, terms);
       return { product, score, matched };
     })
     .filter((item) => item.score > 0)
-    .sort((a, b) => b.score - a.score || b.product.id - a.product.id)
-    .slice(0, limit);
+    .sort((a, b) => b.score - a.score || b.product.id - a.product.id);
+
+  const floor = scored.length ? scored[0].score * minRelative : 0;
+  return scored.filter((item) => item.score >= floor).slice(0, limit);
 }
 
 module.exports = {

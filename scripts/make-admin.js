@@ -10,6 +10,15 @@ async function main() {
     process.exit(1);
   }
 
+  // Hanya satu admin yang diizinkan.
+  const [admin] = await pool.execute("SELECT email FROM users WHERE role = 'admin' AND email <> ?", [email]);
+  if (admin.length) {
+    console.error(`Sudah ada admin (${admin[0].email}). Sistem ini hanya mengizinkan satu akun admin, jadi tidak ada yang diubah.`);
+    process.exitCode = 1;
+    await pool.end();
+    return;
+  }
+
   const [result] = await pool.execute("UPDATE users SET role = 'admin' WHERE email = ?", [email]);
 
   if (!result.affectedRows) {

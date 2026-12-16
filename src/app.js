@@ -150,6 +150,14 @@ app.use((error, req, res, next) => {
     });
   }
 
+  // Kesalahan multer lain (field bukan "image", terlalu banyak bagian, dll.) adalah salah klien.
+  if (error.name === "MulterError" && error.code !== "LIMIT_FILE_SIZE") {
+    return res.status(400).json({
+      success: false,
+      message: "Permintaan unggah tidak valid.",
+    });
+  }
+
   if (error.code === "LIMIT_FILE_SIZE") {
     return res.status(400).json({
       success: false,

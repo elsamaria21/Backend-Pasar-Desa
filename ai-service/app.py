@@ -1,11 +1,12 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from ultralytics import YOLO
 from pathlib import Path
 import numpy as np
 import os
 import threading
+import time
 import torch
 
 # =====================================
@@ -27,7 +28,12 @@ elif torch.backends.mps.is_available():
 else:
     DEVICE = "cpu"
 
-CONF_THRESHOLD = float(os.getenv("AI_CONF_THRESHOLD", "0.4"))
+CONF_THRESHOLD = float(os.getenv("AI_CONF_THRESHOLD", "0.7"))
+
+# Batas agar satu permintaan tidak menahan layanan terlalu lama (Node menunggu 30 dtk).
+AI_QUEUE_TIMEOUT = float(os.getenv("AI_QUEUE_TIMEOUT_S", "8"))   # maks. antre menunggu giliran
+AI_SCAN_BUDGET = float(os.getenv("AI_SCAN_BUDGET_S", "18"))      # maks. waktu menjalankan model
+MAX_IMAGE_PIXELS = int(os.getenv("AI_MAX_PIXELS", str(40_000_000)))  # ~40 MP; foto ponsel 12-50 MP
 
 # =====================================
 # DAFTAR 9 MODEL YOLO LOKAL
@@ -177,13 +183,14 @@ def predict():
         # Memuat model lokal
         model = get_ai_model(model_name)
 
-        # Menjalankan prediksi
-        results = model.predict(
-            source=image_array,
-            conf=0.4,
-            device=DEVICE,
-            verbose=False
-        )
+        # Menjalankan prediksi (diserialkan: objek YOLO tidak aman dipakai paralel)
+        with inference_lock:
+            results = model.predict(
+                source=image_array,
+                conf=CONF_THRESHOLD,
+                device=DEVICE,
+                verbose=False
+            )
 
         predictions = []
 
@@ -241,7 +248,8 @@ def predict():
 
 # Objek YOLO tidak aman dipakai paralel oleh banyak thread Flask,
 # jadi seluruh inferensi diserialkan dengan satu lock.
-inference_lock = threading.Lock()
+# RLock: predict_auto memegang lock selama satu foto penuh (9 model), run_model masuk lagi.
+inference_lock = threading.RLock()
 
 
 def read_image_from_request():
@@ -261,8 +269,19 @@ def read_image_from_request():
         }), 400)
 
     try:
-        return Image.open(file.stream).convert("RGB"), None
-    except (UnidentifiedImageError, OSError):
+        image = Image.open(file.stream)  # malas: piksel belum didekode
+
+        # Tolak foto berdimensi raksasa SEBELUM didekode (PNG kecil bisa berisi ratusan juta piksel).
+        if image.width * image.height > MAX_IMAGE_PIXELS:
+            return None, (jsonify({
+                "success": False,
+                "message": "Dimensi foto terlalu besar. Perkecil foto lalu coba lagi."
+            }), 400)
+
+        # Foto ponsel menyimpan rotasi di EXIF; tanpa ini piksel masuk ke model dalam keadaan miring.
+        image = ImageOps.exif_transpose(image)
+        return image.convert("RGB"), None
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
         return None, (jsonify({
             "success": False,
             "message": "Format gambar tidak valid"
@@ -325,14 +344,31 @@ def predict_auto():
         predictions = []
         skipped = []
 
-        for model_name in MODEL_CONFIG:
-            try:
-                predictions.extend(run_model(model_name, image_array))
-            except FileNotFoundError:
-                skipped.append({"model": model_name, "reason": "file model tidak ada"})
-            except Exception as error:
-                print(f"ERROR MODEL {model_name}:", repr(error))
-                skipped.append({"model": model_name, "reason": "gagal dijalankan"})
+        # Satu foto = satu giliran penuh. Tanpa ini, 9 model dari beberapa foto saling menyela
+        # sehingga SEMUA permintaan selesai terlambat (lalu time out bersamaan), bukan bergantian.
+        if not inference_lock.acquire(timeout=AI_QUEUE_TIMEOUT):
+            return jsonify({
+                "success": False,
+                "message": "Layanan AI sedang sibuk. Coba lagi sebentar."
+            }), 503
+
+        try:
+            deadline = time.monotonic() + AI_SCAN_BUDGET
+
+            for model_name in MODEL_CONFIG:
+                if time.monotonic() > deadline:
+                    skipped.append({"model": model_name, "reason": "waktu habis"})
+                    continue
+
+                try:
+                    predictions.extend(run_model(model_name, image_array))
+                except FileNotFoundError:
+                    skipped.append({"model": model_name, "reason": "file model tidak ada"})
+                except Exception as error:
+                    print(f"ERROR MODEL {model_name}:", repr(error))
+                    skipped.append({"model": model_name, "reason": "gagal dijalankan"})
+        finally:
+            inference_lock.release()
 
         if len(skipped) == len(MODEL_CONFIG):
             return jsonify({

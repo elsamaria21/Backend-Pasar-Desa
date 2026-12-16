@@ -10,7 +10,8 @@
     "db:migrate": "node scripts/db-migrate.js",
     "db:verify": "node scripts/db-verify.js",
     "db:smoke": "node scripts/db-smoke.js",
-    "test": "node --test tests/midtrans.test.js tests/pembayaran-dan-batas.test.js && node tests/voucher-sekali-pakai.test.js"
+    "test": "node --test tests/midtrans.test.js tests/pembayaran-dan-batas.test.js tests/scan.test.js && node tests/voucher-sekali-pakai.test.js",
+    "create-admin": "node scripts/create-admin.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",
